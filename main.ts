@@ -337,16 +337,19 @@ function buildMoveTables(): void {
 // ---------------------------------------------------------------- pruning tables
 // Exact depths of coordinate pairs, by breadth-first search from the solved pair:
 //   P1A[twist * 495 + slice], P1B[flip * 495 + slice]  (phase 1, 18 moves)
+//   P1C[twist * 2048 + flip] (phase 1, 18 moves: the twist/flip pair, slice ignored)
 //   P2A[(cp * 24 + slice) * 2 + parity], P2B[(ep * 24 + slice) * 2 + parity]
 //   (phase 2, the 10 moves of H). Each is an admissible heuristic for its phase.
 let P1A: Uint8Array;
 let P1B: Uint8Array;
+let P1C: Uint8Array;
 let P2A: Uint8Array;
 let P2B: Uint8Array;
 
 function buildPruningTables(): void {
   P1A = new Uint8Array(2187 * 495).fill(255);
   P1B = new Uint8Array(2048 * 495).fill(255);
+  P1C = new Uint8Array(2187 * 2048).fill(255);
   P2A = new Uint8Array(40320 * 24 * 2).fill(255);
   P2B = new Uint8Array(40320 * 24 * 2).fill(255);
   let queue = new Int32Array(2187 * 495);
@@ -381,6 +384,24 @@ function buildPruningTables(): void {
       const nidx = FL[fl * 18 + m] * 495 + SL[sl * 18 + m];
       if (P1B[nidx] === 255) {
         P1B[nidx] = d;
+        queue[tail++] = nidx;
+      }
+    }
+  }
+  queue = new Int32Array(2187 * 2048);
+  head = 0;
+  tail = 0;
+  P1C[0] = 0;
+  queue[tail++] = 0;
+  while (head < tail) {
+    const idx = queue[head++];
+    const d = P1C[idx] + 1;
+    const tw = (idx / 2048) | 0;
+    const fl = idx % 2048;
+    for (let m = 0; m < 18; m++) {
+      const nidx = TW[tw * 18 + m] * 2048 + FL[fl * 18 + m];
+      if (P1C[nidx] === 255) {
+        P1C[nidx] = d;
         queue[tail++] = nidx;
       }
     }
@@ -443,7 +464,7 @@ function p1Search(tw: number, fl: number, sl: number, depth: number, maxDepth: n
     return true;
   }
   if (tw === 0 && fl === 0 && sl === 494) return collect(path);
-  const h = P1A[tw * 495 + sl] > P1B[fl * 495 + sl] ? P1A[tw * 495 + sl] : P1B[fl * 495 + sl];
+  const h = Math.max(P1A[tw * 495 + sl], P1B[fl * 495 + sl], P1C[tw * 2048 + fl]);
   if (depth + h > maxDepth) return false;
   if (depth === maxDepth) return false;
   for (let m = 0; m < 18; m++) {
@@ -496,12 +517,35 @@ function replay(cube: Cube, moves: number[]): Cube {
 // enumeration order is cheap. (Collecting hundreds first and then trying phase 2
 // does not work: enumerating that many phase-1 solutions alone can eat the whole
 // node budget before any phase-2 attempt runs.)
-const MAX_P1_SOLUTIONS = 1500;
+const MAX_P1_SOLUTIONS = 15000;
 // Phase 2 never needs more than this depth for the cubes in this bounty.
 const MAX_P2_DEPTH = 14;
 
+// Merge adjacent turns of the same face (they only meet at the phase-1 /
+// phase-2 join: both searches skip a repeated face). Powers add mod 4, a
+// quarter turn counting 1: equal powers cancel, the rest collapse to one
+// move. The result solves the same cube, only shorter.
+function canonicalize(moves: number[]): number[] {
+  const out = moves.slice();
+  let i = 0;
+  while (i + 1 < out.length) {
+    const f0 = (out[i] / 3) | 0;
+    const f1 = (out[i + 1] / 3) | 0;
+    if (f0 !== f1) {
+      i++;
+      continue;
+    }
+    const q = ((out[i] % 3) + 1 + (out[i + 1] % 3) + 1) % 4;
+    if (q === 0) out.splice(i, 2);
+    else out.splice(i, 2, f0 * 3 + (q - 1));
+    if (i > 0) i--;
+  }
+  return out;
+}
+
 // Search for a solution of at most totalLen moves. Tries phase-1 depths from
-// high to low (a deep phase 1 leaves a shallow, cheap phase 2). Returns the move
+// low to high: a shallow phase 1 is enumerated cheaply, and the deep phase 2
+// it leaves is pruned hard by the exact phase-2 tables. Returns the move
 // list (18-move numbers) or null when none was found inside the node budget.
 function searchTotal(cube: Cube, totalLen: number): number[] | null {
   const tw0 = twistOf(cube.co);
@@ -509,9 +553,9 @@ function searchTotal(cube: Cube, totalLen: number): number[] | null {
   const sl0 = sliceOf(cube.ep);
   const maxD1 = Math.min(12, totalLen);
   // No phase-1 solution is shorter than the root's own lower bound.
-  const h1 = P1A[tw0 * 495 + sl0] > P1B[fl0 * 495 + sl0] ? P1A[tw0 * 495 + sl0] : P1B[fl0 * 495 + sl0];
+  const h1 = Math.max(P1A[tw0 * 495 + sl0], P1B[fl0 * 495 + sl0], P1C[tw0 * 2048 + fl0]);
   const minD1 = Math.max(0, totalLen - MAX_P2_DEPTH, h1);
-  for (let d1 = maxD1; d1 >= minD1; d1--) {
+  for (let d1 = minD1; d1 <= maxD1; d1++) {
     let tried = 0;
     let found: number[] | null = null;
     const path: number[] = [];
@@ -525,7 +569,7 @@ function searchTotal(cube: Cube, totalLen: number): number[] | null {
       tried++;
       return tried >= MAX_P1_SOLUTIONS;
     });
-    if (found) return found;
+    if (found) return canonicalize(found);
     if (S.stop) return null;
   }
   return null;
@@ -535,7 +579,7 @@ function searchTotal(cube: Cube, totalLen: number): number[] | null {
 // Node budget per cube. The first phase secures a solution (at most 22 moves,
 // then 24, 26, ...); the second spends the rest of the budget trying to shorten it.
 const FIRST_ATTEMPT_NODES = 1000000;
-const TOTAL_NODES_PER_CUBE = 16000000;
+const TOTAL_NODES_PER_CUBE = 24000000;
 
 function solveCube(cube: Cube): number[] | null {
   if (isSolved(cube)) return [];
@@ -554,7 +598,10 @@ function solveCube(cube: Cube): number[] | null {
   }
   if (!best) return null;
   S.limit = TOTAL_NODES_PER_CUBE;
-  while (best.length > 16 && S.nodes < TOTAL_NODES_PER_CUBE) {
+  // No length floor: keep shortening until the budget runs out or a target
+  // length is exhaustively out of reach. (par is the scramble's length less
+  // two, which this program never sees, so there is no target to stop at.)
+  while (S.nodes < TOTAL_NODES_PER_CUBE) {
     S.stop = false;
     const sol = searchTotal(cube, best.length - 1);
     if (sol) best = sol;
